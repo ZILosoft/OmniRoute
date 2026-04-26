@@ -45,6 +45,7 @@ import {
 } from "@/lib/usage/tokenAccounting";
 import { recordCost } from "@/domain/costRules";
 import { calculateCost } from "@/lib/usage/costCalculator";
+import { checkApiKeyShare, buildShareResponseHeaders } from "@/lib/quotaShare";
 import { buildOmniRouteResponseMetaHeaders } from "@/domain/omnirouteResponseMeta";
 import { CLAUDE_OAUTH_TOOL_PREFIX } from "../translator/request/openai-to-claude.ts";
 import {
@@ -790,6 +791,48 @@ export async function handleChatCore({
   // using providerSpecificData.extraApiKeys (API Key Round-Robin feature)
   if (connectionId && credentials && !credentials.connectionId) {
     credentials.connectionId = connectionId;
+  }
+
+  // Migration 028: Per-API-key quota share enforcement.
+  // Runs here (rather than in enforceApiKeyPolicy) because connectionId is
+  // resolved per-call but the API key metadata is fetched at auth time.
+  if (apiKeyInfo?.id && (apiKeyInfo.quotaWindow || apiKeyInfo.maxQuotaSharePct)) {
+    const shareResult = checkApiKeyShare({
+      apiKeyId: apiKeyInfo.id,
+      connectionId: connectionId || null,
+      quotaWindow: apiKeyInfo.quotaWindow ?? null,
+      quotaWindowMaxTokens: apiKeyInfo.quotaWindowMaxTokens ?? null,
+      quotaWindowMaxCostUsd: apiKeyInfo.quotaWindowMaxCostUsd ?? null,
+      maxQuotaSharePct: apiKeyInfo.maxQuotaSharePct ?? null,
+    });
+    if (!shareResult.allowed) {
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+        ...buildShareResponseHeaders(shareResult),
+      };
+      log?.warn?.(
+        "QUOTA_SHARE",
+        `Blocked api_key=${apiKeyInfo.id} reason=${shareResult.reason} ${shareResult.message}`
+      );
+      persistFailureUsage(HTTP_STATUS.RATE_LIMITED, "quota_share_exceeded");
+      return {
+        success: false,
+        status: HTTP_STATUS.RATE_LIMITED,
+        error: shareResult.message ?? "Quota share limit reached",
+        response: new Response(
+          JSON.stringify({
+            error: {
+              message: shareResult.message ?? "Quota share limit reached",
+              type: "quota_share_exceeded",
+              code: shareResult.reason ?? "quota_share",
+              window: shareResult.bounds.effectiveWindow,
+              reset_at: shareResult.bounds.resetAtIso,
+            },
+          }),
+          { status: HTTP_STATUS.RATE_LIMITED, headers }
+        ),
+      };
+    }
   }
 
   const endpointPath = String(clientRawRequest?.endpoint || "");

@@ -366,6 +366,20 @@ export async function updateProviderConnection(id: string, data: JsonRecord) {
     merged.providerSpecificData
   );
   _updateConnectionRow(db, id, encryptConnectionFields({ ...merged }));
+
+  // Migration 028: max_quota_cap_pct lives outside the main UPDATE statement.
+  // Apply it through the dedicated setter so the column is created on demand.
+  if (Object.prototype.hasOwnProperty.call(data, "maxQuotaCapPct")) {
+    const raw = (data as { maxQuotaCapPct?: unknown }).maxQuotaCapPct;
+    if (raw === null || raw === undefined) {
+      setConnectionMaxQuotaCapPct(id, null);
+      merged.maxQuotaCapPct = null;
+    } else if (typeof raw === "number" && Number.isFinite(raw) && raw > 0 && raw <= 1) {
+      setConnectionMaxQuotaCapPct(id, raw);
+      merged.maxQuotaCapPct = raw;
+    }
+  }
+
   backupDbFile("pre-write");
   invalidateDbCache("connections"); // Bust connections read cache
 
@@ -641,4 +655,69 @@ export function formatResetCountdown(resetAt: string | number | null | undefined
   if (hours > 0) return `${hours}h ${minutes}m`;
   if (minutes > 0) return `${minutes}m ${seconds}s`;
   return `${seconds}s`;
+}
+
+// ──────────────── Migration 028: Per-connection quota cap ──────────────────
+// max_quota_cap_pct stored as a fraction in [0..1] to match `percentUsed`
+// in quotaPreflight. NULL → fall back to default exhaustion threshold.
+
+let _maxQuotaCapColumnReady = false;
+function ensureMaxQuotaCapColumn(db: DbLike): void {
+  if (_maxQuotaCapColumnReady) return;
+  try {
+    const columns = db.prepare<{ name?: unknown }>("PRAGMA table_info(provider_connections)").all();
+    const has = columns.some((c) => String(c.name ?? "") === "max_quota_cap_pct");
+    if (!has) {
+      (db as unknown as { exec: (sql: string) => void }).exec(
+        "ALTER TABLE provider_connections ADD COLUMN max_quota_cap_pct REAL"
+      );
+      console.log("[DB] Added provider_connections.max_quota_cap_pct column");
+    }
+    _maxQuotaCapColumnReady = true;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.warn("[DB] Failed to verify provider_connections.max_quota_cap_pct:", message);
+  }
+}
+
+/**
+ * Get the per-connection quota cap (fraction in [0..1]) or null if unset.
+ */
+export function getConnectionMaxQuotaCapPct(connectionId: string): number | null {
+  if (!connectionId) return null;
+  const db = getDbInstance() as unknown as DbLike;
+  ensureMaxQuotaCapColumn(db);
+  const row = db
+    .prepare<{
+      max_quota_cap_pct?: number | null;
+    }>("SELECT max_quota_cap_pct FROM provider_connections WHERE id = ?")
+    .get(connectionId);
+  const v = row?.max_quota_cap_pct;
+  if (typeof v !== "number" || !Number.isFinite(v) || v <= 0 || v > 1) return null;
+  return v;
+}
+
+/**
+ * Set the per-connection quota cap. Pass null to clear.
+ * Value is a fraction in (0..1]; values outside the range are clamped or rejected.
+ */
+export function setConnectionMaxQuotaCapPct(connectionId: string, pct: number | null): boolean {
+  if (!connectionId) return false;
+  const db = getDbInstance() as unknown as DbLike;
+  ensureMaxQuotaCapColumn(db);
+  let stored: number | null = null;
+  if (pct !== null) {
+    if (typeof pct !== "number" || !Number.isFinite(pct) || pct <= 0 || pct > 1) {
+      throw new Error("max_quota_cap_pct must be a fraction in (0, 1]");
+    }
+    stored = pct;
+  }
+  const result = db
+    .prepare("UPDATE provider_connections SET max_quota_cap_pct = ?, updated_at = ? WHERE id = ?")
+    .run(stored, new Date().toISOString(), connectionId);
+  if ((result.changes ?? 0) > 0) {
+    invalidateDbCache("connections");
+    return true;
+  }
+  return false;
 }

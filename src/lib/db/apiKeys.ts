@@ -28,6 +28,15 @@ export interface AccessSchedule {
   tz: string;
 }
 
+export type QuotaWindowType = "daily" | "weekly" | "monthly" | "provider_session";
+
+const QUOTA_WINDOW_VALUES: ReadonlySet<QuotaWindowType> = new Set([
+  "daily",
+  "weekly",
+  "monthly",
+  "provider_session",
+]);
+
 interface ApiKeyMetadata {
   id: string;
   name: string;
@@ -42,6 +51,11 @@ interface ApiKeyMetadata {
   maxRequestsPerMinute: number | null;
   // T08: Per-key max concurrent sticky sessions (0 = unlimited)
   maxSessions: number;
+  // Migration 028: per-key window-based quota share for shared subscriptions
+  quotaWindow: QuotaWindowType | null;
+  quotaWindowMaxTokens: number | null;
+  quotaWindowMaxCostUsd: number | null;
+  maxQuotaSharePct: number | null;
 }
 
 interface ApiKeyRow extends JsonRecord {
@@ -204,6 +218,23 @@ function ensureApiKeysColumns(db: ApiKeysDbLike) {
       db.exec("ALTER TABLE api_keys ADD COLUMN max_sessions INTEGER NOT NULL DEFAULT 0");
       console.log("[DB] Added api_keys.max_sessions column");
     }
+    // Migration 028: per-key window-based quota share
+    if (!columnNames.has("quota_window")) {
+      db.exec("ALTER TABLE api_keys ADD COLUMN quota_window TEXT");
+      console.log("[DB] Added api_keys.quota_window column");
+    }
+    if (!columnNames.has("quota_window_max_tokens")) {
+      db.exec("ALTER TABLE api_keys ADD COLUMN quota_window_max_tokens INTEGER");
+      console.log("[DB] Added api_keys.quota_window_max_tokens column");
+    }
+    if (!columnNames.has("quota_window_max_cost_usd")) {
+      db.exec("ALTER TABLE api_keys ADD COLUMN quota_window_max_cost_usd REAL");
+      console.log("[DB] Added api_keys.quota_window_max_cost_usd column");
+    }
+    if (!columnNames.has("max_quota_share_pct")) {
+      db.exec("ALTER TABLE api_keys ADD COLUMN max_quota_share_pct REAL");
+      console.log("[DB] Added api_keys.max_quota_share_pct column");
+    }
     _schemaChecked = true;
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -229,7 +260,7 @@ function getPreparedStatements(db: ApiKeysDbLike): ApiKeysStatements {
     _stmtGetKeyById = db.prepare<ApiKeyRow>("SELECT * FROM api_keys WHERE id = ?");
     _stmtValidateKey = db.prepare<JsonRecord>("SELECT 1 FROM api_keys WHERE key = ?");
     _stmtGetKeyMetadata = db.prepare<ApiKeyRow>(
-      "SELECT id, name, machine_id, allowed_models, allowed_connections, no_log, auto_resolve, is_active, access_schedule, max_requests_per_day, max_requests_per_minute, max_sessions FROM api_keys WHERE key = ?"
+      "SELECT id, name, machine_id, allowed_models, allowed_connections, no_log, auto_resolve, is_active, access_schedule, max_requests_per_day, max_requests_per_minute, max_sessions, quota_window, quota_window_max_tokens, quota_window_max_cost_usd, max_quota_share_pct FROM api_keys WHERE key = ?"
     );
     _stmtInsertKey = db.prepare(
       "INSERT INTO api_keys (id, name, key, machine_id, allowed_models, no_log, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
@@ -356,6 +387,12 @@ function parseAccessSchedule(value: unknown): AccessSchedule | null {
   }
 }
 
+function parseQuotaWindow(value: unknown): QuotaWindowType | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim() as QuotaWindowType;
+  return QUOTA_WINDOW_VALUES.has(trimmed) ? trimmed : null;
+}
+
 /**
  * Helper function to safely parse allowed_connections JSON
  */
@@ -427,6 +464,11 @@ export async function updateApiKeyPermissions(
         maxRequestsPerMinute?: number | null;
         // T08: max concurrent sessions for this key (0 = unlimited)
         maxSessions?: number | null;
+        // Migration 028: per-key quota share window limits
+        quotaWindow?: QuotaWindowType | null;
+        quotaWindowMaxTokens?: number | null;
+        quotaWindowMaxCostUsd?: number | null;
+        maxQuotaSharePct?: number | null;
       }
 ) {
   const db = getDbInstance() as ApiKeysDbLike;
@@ -446,6 +488,10 @@ export async function updateApiKeyPermissions(
           maxRequestsPerDay: update.maxRequestsPerDay,
           maxRequestsPerMinute: update.maxRequestsPerMinute,
           maxSessions: (update as { maxSessions?: number | null }).maxSessions,
+          quotaWindow: update.quotaWindow,
+          quotaWindowMaxTokens: update.quotaWindowMaxTokens,
+          quotaWindowMaxCostUsd: update.quotaWindowMaxCostUsd,
+          maxQuotaSharePct: update.maxQuotaSharePct,
         };
 
   if (
@@ -458,7 +504,11 @@ export async function updateApiKeyPermissions(
     normalized.accessSchedule === undefined &&
     normalized.maxRequestsPerDay === undefined &&
     normalized.maxRequestsPerMinute === undefined &&
-    (normalized as Record<string, unknown>).maxSessions === undefined
+    (normalized as Record<string, unknown>).maxSessions === undefined &&
+    normalized.quotaWindow === undefined &&
+    normalized.quotaWindowMaxTokens === undefined &&
+    normalized.quotaWindowMaxCostUsd === undefined &&
+    normalized.maxQuotaSharePct === undefined
   ) {
     return false;
   }
@@ -476,6 +526,10 @@ export async function updateApiKeyPermissions(
     maxRequestsPerDay?: number | null;
     maxRequestsPerMinute?: number | null;
     maxSessions?: number;
+    quotaWindow?: string | null;
+    quotaWindowMaxTokens?: number | null;
+    quotaWindowMaxCostUsd?: number | null;
+    maxQuotaSharePct?: number | null;
   } = { id };
 
   if (normalized.name !== undefined) {
@@ -530,6 +584,33 @@ export async function updateApiKeyPermissions(
   if (maxSessionsUpdate !== undefined) {
     updates.push("max_sessions = @maxSessions");
     params.maxSessions = typeof maxSessionsUpdate === "number" ? Math.max(0, maxSessionsUpdate) : 0;
+  }
+
+  if (normalized.quotaWindow !== undefined) {
+    updates.push("quota_window = @quotaWindow");
+    params.quotaWindow = parseQuotaWindow(normalized.quotaWindow);
+  }
+
+  if (normalized.quotaWindowMaxTokens !== undefined) {
+    updates.push("quota_window_max_tokens = @quotaWindowMaxTokens");
+    params.quotaWindowMaxTokens =
+      typeof normalized.quotaWindowMaxTokens === "number" && normalized.quotaWindowMaxTokens > 0
+        ? Math.floor(normalized.quotaWindowMaxTokens)
+        : null;
+  }
+
+  if (normalized.quotaWindowMaxCostUsd !== undefined) {
+    updates.push("quota_window_max_cost_usd = @quotaWindowMaxCostUsd");
+    params.quotaWindowMaxCostUsd =
+      typeof normalized.quotaWindowMaxCostUsd === "number" && normalized.quotaWindowMaxCostUsd > 0
+        ? normalized.quotaWindowMaxCostUsd
+        : null;
+  }
+
+  if (normalized.maxQuotaSharePct !== undefined) {
+    updates.push("max_quota_share_pct = @maxQuotaSharePct");
+    const raw = normalized.maxQuotaSharePct;
+    params.maxQuotaSharePct = typeof raw === "number" && raw > 0 && raw <= 100 ? raw : null;
   }
 
   const result = db.prepare(`UPDATE api_keys SET ${updates.join(", ")} WHERE id = @id`).run(params);
@@ -627,6 +708,11 @@ export async function getApiKeyMetadata(
 
   const rawMaxSessions = record.max_sessions ?? record.maxSessions;
 
+  const rawQuotaWindow = record.quota_window ?? record.quotaWindow;
+  const rawQuotaTokens = record.quota_window_max_tokens ?? record.quotaWindowMaxTokens;
+  const rawQuotaCost = record.quota_window_max_cost_usd ?? record.quotaWindowMaxCostUsd;
+  const rawSharePct = record.max_quota_share_pct ?? record.maxQuotaSharePct;
+
   const metadata: ApiKeyMetadata = {
     id: metadataId,
     name: metadataName,
@@ -643,6 +729,13 @@ export async function getApiKeyMetadata(
     maxRequestsPerMinute: typeof rawMaxRPM === "number" && rawMaxRPM > 0 ? rawMaxRPM : null,
     // T08: max concurrent sessions; 0 = unlimited (default & backward-compatible)
     maxSessions: typeof rawMaxSessions === "number" && rawMaxSessions > 0 ? rawMaxSessions : 0,
+    quotaWindow: parseQuotaWindow(rawQuotaWindow),
+    quotaWindowMaxTokens:
+      typeof rawQuotaTokens === "number" && rawQuotaTokens > 0 ? rawQuotaTokens : null,
+    quotaWindowMaxCostUsd:
+      typeof rawQuotaCost === "number" && rawQuotaCost > 0 ? rawQuotaCost : null,
+    maxQuotaSharePct:
+      typeof rawSharePct === "number" && rawSharePct > 0 && rawSharePct <= 100 ? rawSharePct : null,
   };
 
   if (!metadata.id) {

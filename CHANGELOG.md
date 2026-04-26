@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### ✨ New Features
+
+- **feat(api,db,sse):** Per-API-key quota share for shared upstream subscriptions. Adds new fields on API keys — `quotaWindow` (`daily` / `weekly` / `monthly` / `provider_session`), `quotaWindowMaxTokens`, `quotaWindowMaxCostUsd`, `maxQuotaSharePct` — and a per-connection global cap `maxQuotaCapPct` that overrides the previously hardcoded 0.95 exhaustion threshold in `quotaPreflight`. Lets multiple users share one Claude Pro / Codex / similar subscription with enforced budgets per key. Migration `028_quota_share_limits.sql` adds the columns and indexes plus `usage_history.cost_usd` for the cost-based metric. Returns `429` with `x-quota-share-*` headers when a window quota is exhausted. UI exposed in API Manager → permissions modal; per-connection cap is configurable via `PUT /api/providers/[id]` (UI follow-up).
+
 ---
 
 ## [3.6.9] — 2026-04-19

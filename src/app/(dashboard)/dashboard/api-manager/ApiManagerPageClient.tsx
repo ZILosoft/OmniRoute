@@ -60,6 +60,8 @@ interface AccessSchedule {
   tz: string;
 }
 
+type QuotaWindowType = "daily" | "weekly" | "monthly" | "provider_session";
+
 interface ApiKey {
   id: string;
   name: string;
@@ -71,7 +73,19 @@ interface ApiKey {
   isActive?: boolean;
   maxSessions?: number;
   accessSchedule?: AccessSchedule | null;
+  // Migration 028: per-key quota share
+  quotaWindow?: QuotaWindowType | null;
+  quotaWindowMaxTokens?: number | null;
+  quotaWindowMaxCostUsd?: number | null;
+  maxQuotaSharePct?: number | null;
   createdAt: string;
+}
+
+interface QuotaSharePayload {
+  quotaWindow: QuotaWindowType | null;
+  quotaWindowMaxTokens: number | null;
+  quotaWindowMaxCostUsd: number | null;
+  maxQuotaSharePct: number | null;
 }
 
 interface ProviderConnection {
@@ -183,15 +197,12 @@ export default function ApiManagerPageClient() {
 
       for (const key of apiKeys) {
         // Match analytics entry by key name (reliable across both systems)
-        const analyticsMatch = byApiKey.find(
-          (entry: any) => entry.apiKeyName === key.name
-        );
+        const analyticsMatch = byApiKey.find((entry: any) => entry.apiKeyName === key.name);
 
         // The call-logs endpoint returns entries sorted by timestamp DESC,
         // so the first match is the most recent one.
-        const lastUsed = (logs || []).find(
-          (log: any) => log.apiKeyName === key.name
-        )?.timestamp || null;
+        const lastUsed =
+          (logs || []).find((log: any) => log.apiKeyName === key.name)?.timestamp || null;
 
         stats[key.id] = {
           totalRequests: analyticsMatch?.requests ?? 0,
@@ -328,7 +339,8 @@ export default function ApiManagerPageClient() {
     autoResolve: boolean,
     isActive: boolean,
     maxSessions: number,
-    accessSchedule: AccessSchedule | null
+    accessSchedule: AccessSchedule | null,
+    quotaShare: QuotaSharePayload
   ) => {
     if (!editingKey || !editingKey.id) return;
 
@@ -373,6 +385,10 @@ export default function ApiManagerPageClient() {
           isActive,
           maxSessions: normalizedMaxSessions,
           accessSchedule,
+          quotaWindow: quotaShare.quotaWindow,
+          quotaWindowMaxTokens: quotaShare.quotaWindowMaxTokens,
+          quotaWindowMaxCostUsd: quotaShare.quotaWindowMaxCostUsd,
+          maxQuotaSharePct: quotaShare.maxQuotaSharePct,
         }),
       });
 
@@ -868,7 +884,8 @@ const PermissionsModal = memo(function PermissionsModal({
     autoResolve: boolean,
     isActive: boolean,
     maxSessions: number,
-    accessSchedule: AccessSchedule | null
+    accessSchedule: AccessSchedule | null,
+    quotaShare: QuotaSharePayload
   ) => void;
 }) {
   const t = useTranslations("apiManager");
@@ -886,6 +903,22 @@ const PermissionsModal = memo(function PermissionsModal({
   const [keyIsActive, setKeyIsActive] = useState(apiKey?.isActive !== false);
   const [maxSessions, setMaxSessions] = useState(
     typeof apiKey?.maxSessions === "number" && apiKey.maxSessions > 0 ? apiKey.maxSessions : 0
+  );
+  const [quotaWindow, setQuotaWindow] = useState<QuotaWindowType | "">(apiKey?.quotaWindow ?? "");
+  const [quotaTokens, setQuotaTokens] = useState<string>(
+    typeof apiKey?.quotaWindowMaxTokens === "number" && apiKey.quotaWindowMaxTokens > 0
+      ? String(apiKey.quotaWindowMaxTokens)
+      : ""
+  );
+  const [quotaCost, setQuotaCost] = useState<string>(
+    typeof apiKey?.quotaWindowMaxCostUsd === "number" && apiKey.quotaWindowMaxCostUsd > 0
+      ? String(apiKey.quotaWindowMaxCostUsd)
+      : ""
+  );
+  const [quotaSharePct, setQuotaSharePct] = useState<string>(
+    typeof apiKey?.maxQuotaSharePct === "number" && apiKey.maxQuotaSharePct > 0
+      ? String(apiKey.maxQuotaSharePct)
+      : ""
   );
   const [scheduleEnabled, setScheduleEnabled] = useState(apiKey?.accessSchedule?.enabled === true);
   const [scheduleFrom, setScheduleFrom] = useState(apiKey?.accessSchedule?.from ?? "08:00");
@@ -992,6 +1025,18 @@ const PermissionsModal = memo(function PermissionsModal({
           tz: scheduleTz,
         }
       : null;
+    const parsedTokens = Number.parseInt(quotaTokens || "", 10);
+    const parsedCost = Number.parseFloat(quotaCost || "");
+    const parsedSharePct = Number.parseFloat(quotaSharePct || "");
+    const quotaShare: QuotaSharePayload = {
+      quotaWindow: quotaWindow === "" ? null : quotaWindow,
+      quotaWindowMaxTokens: Number.isFinite(parsedTokens) && parsedTokens > 0 ? parsedTokens : null,
+      quotaWindowMaxCostUsd: Number.isFinite(parsedCost) && parsedCost > 0 ? parsedCost : null,
+      maxQuotaSharePct:
+        Number.isFinite(parsedSharePct) && parsedSharePct > 0 && parsedSharePct <= 100
+          ? parsedSharePct
+          : null,
+    };
     onSave(
       allowAll ? [] : selectedModels,
       noLogEnabled,
@@ -999,7 +1044,8 @@ const PermissionsModal = memo(function PermissionsModal({
       autoResolveEnabled,
       keyIsActive,
       maxSessions,
-      schedule
+      schedule,
+      quotaShare
     );
   }, [
     onSave,
@@ -1016,6 +1062,10 @@ const PermissionsModal = memo(function PermissionsModal({
     scheduleUntil,
     scheduleDays,
     scheduleTz,
+    quotaWindow,
+    quotaTokens,
+    quotaCost,
+    quotaSharePct,
   ]);
 
   const selectedCount = selectedModels.length;
@@ -1121,6 +1171,72 @@ const PermissionsModal = memo(function PermissionsModal({
                 setMaxSessions(Number.isFinite(parsed) && parsed > 0 ? parsed : 0);
               }}
             />
+          </div>
+        </div>
+
+        {/* Migration 028: Quota share window */}
+        <div className="flex flex-col gap-3 p-3 rounded-lg border border-border bg-surface/40">
+          <div className="flex flex-col gap-1">
+            <p className="text-sm font-medium text-text-main">Quota share window</p>
+            <p className="text-xs text-text-muted">
+              Limits how much this key may consume in a rolling window. Empty = no limit.
+              <br />
+              Use this to split a shared subscription (e.g. Claude Pro) between multiple keys.
+            </p>
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <label className="text-xs text-text-muted mb-1 block">Window</label>
+              <select
+                value={quotaWindow}
+                onChange={(e) => setQuotaWindow(e.target.value as QuotaWindowType | "")}
+                className="w-full px-2 py-1.5 text-sm border border-border rounded-md bg-background text-text-main"
+              >
+                <option value="">— off —</option>
+                <option value="daily">Daily (UTC)</option>
+                <option value="weekly">Weekly (Mon–Sun, UTC)</option>
+                <option value="monthly">Monthly (UTC)</option>
+                <option value="provider_session">Provider session (e.g. Claude 5h)</option>
+              </select>
+            </div>
+            <div>
+              <label className="text-xs text-text-muted mb-1 block">
+                Max share % of connection
+              </label>
+              <Input
+                type="number"
+                min={1}
+                max={100}
+                step={1}
+                placeholder="e.g. 50"
+                value={quotaSharePct}
+                onChange={(e) => setQuotaSharePct(e.target.value)}
+              />
+            </div>
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <label className="text-xs text-text-muted mb-1 block">Max tokens / window</label>
+              <Input
+                type="number"
+                min={1}
+                step={1}
+                placeholder="e.g. 1000000"
+                value={quotaTokens}
+                onChange={(e) => setQuotaTokens(e.target.value)}
+              />
+            </div>
+            <div>
+              <label className="text-xs text-text-muted mb-1 block">Max USD / window</label>
+              <Input
+                type="number"
+                min={0}
+                step={0.01}
+                placeholder="e.g. 5.00"
+                value={quotaCost}
+                onChange={(e) => setQuotaCost(e.target.value)}
+              />
+            </div>
           </div>
         </div>
 

@@ -23,6 +23,8 @@ interface AccessSchedule {
   tz: string;
 }
 
+export type QuotaWindowType = "daily" | "weekly" | "monthly" | "provider_session";
+
 /** Metadata stored for an API key in the local database. */
 export interface ApiKeyMetadata {
   id: string;
@@ -38,6 +40,11 @@ export interface ApiKeyMetadata {
   maxRequestsPerDay?: number | null;
   maxRequestsPerMinute?: number | null;
   maxSessions?: number | null;
+  // Migration 028: per-key window-based quota share
+  quotaWindow?: QuotaWindowType | null;
+  quotaWindowMaxTokens?: number | null;
+  quotaWindowMaxCostUsd?: number | null;
+  maxQuotaSharePct?: number | null;
 }
 
 /**

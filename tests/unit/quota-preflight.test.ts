@@ -107,3 +107,57 @@ test("preflightQuota blocks when usage reaches the exhaustion threshold", async 
   assert.equal(infos.length, 1);
   assert.match(infos[0], /switching/i);
 });
+
+// Migration 028: per-connection cap overrides the default 0.95 threshold.
+test("preflightQuota uses connection.maxQuotaCapPct when provided (top-level)", async () => {
+  const infos = [];
+  registerQuotaFetcher("provider-cap-top", async () => ({
+    used: 55,
+    total: 100,
+    percentUsed: 0.55,
+  }));
+
+  // 55% used, cap 0.5 → must block.
+  const result = await withPatchedConsole(
+    "info",
+    (m) => infos.push(m),
+    async () =>
+      preflightQuota("provider-cap-top", "conn-cap-1", {
+        maxQuotaCapPct: 0.5,
+        providerSpecificData: { quotaPreflightEnabled: true },
+      })
+  );
+  assert.equal(result.proceed, false);
+  assert.equal(result.reason, "quota_exhausted");
+  assert.match(infos[0], /cap 50%/);
+});
+
+test("preflightQuota uses providerSpecificData.maxQuotaCapPct when no top-level value", async () => {
+  registerQuotaFetcher("provider-cap-psd", async () => ({
+    used: 60,
+    total: 100,
+    percentUsed: 0.6,
+  }));
+
+  const result = await preflightQuota("provider-cap-psd", "conn-cap-2", {
+    providerSpecificData: { quotaPreflightEnabled: true, maxQuotaCapPct: 0.7 },
+  });
+  // 60% < 70% cap → must proceed.
+  assert.equal(result.proceed, true);
+  assert.equal(result.quotaPercent, 0.6);
+});
+
+test("preflightQuota ignores out-of-range cap values and falls back to default", async () => {
+  registerQuotaFetcher("provider-cap-bad", async () => ({
+    used: 96,
+    total: 100,
+    percentUsed: 0.96,
+  }));
+
+  // -0.1 and 2 are invalid → default 0.95 used → blocks at 0.96.
+  const result = await preflightQuota("provider-cap-bad", "conn-cap-3", {
+    maxQuotaCapPct: -0.1,
+    providerSpecificData: { quotaPreflightEnabled: true, maxQuotaCapPct: 2 },
+  });
+  assert.equal(result.proceed, false);
+});

@@ -71,6 +71,10 @@ export async function PATCH(request, { params }) {
       isActive,
       maxSessions,
       accessSchedule,
+      quotaWindow,
+      quotaWindowMaxTokens,
+      quotaWindowMaxCostUsd,
+      maxQuotaSharePct,
     } = validation.data;
 
     const payload: Parameters<typeof updateApiKeyPermissions>[1] = {};
@@ -82,6 +86,10 @@ export async function PATCH(request, { params }) {
     if (isActive !== undefined) payload.isActive = isActive;
     if (maxSessions !== undefined) payload.maxSessions = maxSessions;
     if (accessSchedule !== undefined) payload.accessSchedule = accessSchedule;
+    if (quotaWindow !== undefined) payload.quotaWindow = quotaWindow;
+    if (quotaWindowMaxTokens !== undefined) payload.quotaWindowMaxTokens = quotaWindowMaxTokens;
+    if (quotaWindowMaxCostUsd !== undefined) payload.quotaWindowMaxCostUsd = quotaWindowMaxCostUsd;
+    if (maxQuotaSharePct !== undefined) payload.maxQuotaSharePct = maxQuotaSharePct;
 
     const updated = await updateApiKeyPermissions(id, payload);
     if (!updated) {
@@ -101,6 +109,10 @@ export async function PATCH(request, { params }) {
       ...(isActive !== undefined && { isActive }),
       ...(maxSessions !== undefined && { maxSessions }),
       ...(accessSchedule !== undefined && { accessSchedule }),
+      ...(quotaWindow !== undefined && { quotaWindow }),
+      ...(quotaWindowMaxTokens !== undefined && { quotaWindowMaxTokens }),
+      ...(quotaWindowMaxCostUsd !== undefined && { quotaWindowMaxCostUsd }),
+      ...(maxQuotaSharePct !== undefined && { maxQuotaSharePct }),
     });
   } catch (error) {
     console.log("Error updating key permissions:", error);

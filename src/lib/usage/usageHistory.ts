@@ -16,6 +16,7 @@ import {
   getPromptCacheReadTokens,
   getReasoningTokens,
 } from "./tokenAccounting";
+import { calculateCost } from "./costCalculator";
 
 type JsonRecord = Record<string, unknown>;
 
@@ -155,12 +156,23 @@ export async function saveRequestUsage(entry: any) {
     const db = getDbInstance();
     const timestamp = entry.timestamp || new Date().toISOString();
 
+    let costUsd = 0;
+    if (typeof entry.costUsd === "number" && Number.isFinite(entry.costUsd) && entry.costUsd > 0) {
+      costUsd = entry.costUsd;
+    } else if (entry.provider && entry.model && entry.tokens) {
+      try {
+        costUsd = await calculateCost(entry.provider, entry.model, entry.tokens);
+      } catch {
+        costUsd = 0;
+      }
+    }
+
     db.prepare(
       `
       INSERT INTO usage_history (provider, model, connection_id, api_key_id, api_key_name,
         tokens_input, tokens_output, tokens_cache_read, tokens_cache_creation, tokens_reasoning,
-        status, success, latency_ms, ttft_ms, error_code, timestamp)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        status, success, latency_ms, ttft_ms, error_code, cost_usd, timestamp)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `
     ).run(
       entry.provider || null,
@@ -182,6 +194,7 @@ export async function saveRequestUsage(entry: any) {
           ? Number(entry.latencyMs)
           : 0,
       entry.errorCode || null,
+      costUsd,
       timestamp
     );
   } catch (error) {

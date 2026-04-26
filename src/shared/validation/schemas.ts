@@ -1300,6 +1300,8 @@ const accessScheduleSchema = z.object({
   tz: z.string().min(1).max(100),
 });
 
+const quotaWindowEnum = z.enum(["daily", "weekly", "monthly", "provider_session"]);
+
 export const updateKeyPermissionsSchema = z
   .object({
     name: z.string().trim().min(1).max(200).optional(),
@@ -1310,6 +1312,11 @@ export const updateKeyPermissionsSchema = z
     isActive: z.boolean().optional(),
     maxSessions: z.number().int().min(0).max(10000).optional(),
     accessSchedule: z.union([accessScheduleSchema, z.null()]).optional(),
+    // Migration 028: per-key quota share window limits
+    quotaWindow: z.union([quotaWindowEnum, z.null()]).optional(),
+    quotaWindowMaxTokens: z.union([z.number().int().positive(), z.null()]).optional(),
+    quotaWindowMaxCostUsd: z.union([z.number().positive(), z.null()]).optional(),
+    maxQuotaSharePct: z.union([z.number().positive().max(100), z.null()]).optional(),
   })
   .superRefine((value, ctx) => {
     if (
@@ -1320,7 +1327,11 @@ export const updateKeyPermissionsSchema = z
       value.autoResolve === undefined &&
       value.isActive === undefined &&
       value.maxSessions === undefined &&
-      value.accessSchedule === undefined
+      value.accessSchedule === undefined &&
+      value.quotaWindow === undefined &&
+      value.quotaWindowMaxTokens === undefined &&
+      value.quotaWindowMaxCostUsd === undefined &&
+      value.maxQuotaSharePct === undefined
     ) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
@@ -1406,6 +1417,9 @@ export const updateProviderConnectionSchema = z
     lastTested: z.union([z.string(), z.null()]).optional(),
     healthCheckInterval: z.coerce.number().int().min(0).optional(),
     group: z.union([z.string().max(100), z.null()]).optional(),
+    // Migration 028: per-connection global usage cap (fraction in (0, 1]).
+    // Replaces the hardcoded 0.95 exhaustion threshold in quotaPreflight.
+    maxQuotaCapPct: z.union([z.number().positive().max(1), z.null()]).optional(),
     // Partial patch of per-connection provider-specific settings (e.g. quota toggles)
     providerSpecificData: z
       .record(z.string(), z.unknown())
